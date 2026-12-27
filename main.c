@@ -1315,10 +1315,31 @@ static int add_file_to_archive(FILE *out_arc, Node *node,
         if (opt_old_method) method = '5';
         if (method != '0' && rawlen > 0) {
             unsigned long clen = 0;
+            unsigned long clen1 = 0;
             unsigned char *comp;
+            unsigned char *comp1;
             int lhm = (method == '5') ? 5 : 7;
             int aborted = 0;
-            comp = lh_compress_limited(lhm, raw, rawlen, &clen, &aborted);
+            int aborted1 = 0;
+            int level = 1;
+            if (opt_ctype == 't') level = 0;
+            else if (opt_ctype == '1' || opt_ctype == '2' || opt_ctype == 'e') level = 1;
+            else if (opt_ctype == 'a') level = 2;
+            else if (opt_ctype == 'b') level = 3;
+            comp = lh_compress_limited_level(lhm, raw, rawlen, &clen, &aborted, level);
+            if (level >= 2) {
+                comp1 = lh_compress_limited_level(lhm, raw, rawlen, &clen1, &aborted1, 1);
+                if (comp1) {
+                    if (!comp || clen1 < clen) {
+                        free(comp);
+                        comp = comp1;
+                        clen = clen1;
+                        aborted = 0;
+                    } else {
+                        free(comp1);
+                    }
+                }
+            }
             if (!comp) {
                 if (!aborted) {
                     free(raw);

@@ -8,7 +8,7 @@ typedef unsigned long u32;
 
 #define MAX_SYMS 512
 #define MAX_LEN 16
-#define BLOCK_TOKENS 16384
+#define BLOCK_TOKENS_MAX 32768
 #define FAST_BITS 10
 #define FAST_SIZE (1 << FAST_BITS)
 
@@ -779,7 +779,9 @@ static int flush_llblock(BitW *bw, const Tok *toks, int ntoks, int method)
             u32 d0 = toks[i].dist - 1;
             int llcode;
             if (method == 7) {
-                if (len <= 10) {
+                if (len == 514) {
+                    llcode = 288;
+                } else if (len <= 10) {
                     llcode = (int)len + 253;
                 } else {
                     int c;
@@ -926,7 +928,10 @@ static int flush_llblock(BitW *bw, const Tok *toks, int ntoks, int method)
             u32 d0 = toks[i].dist - 1;
             int llcode;
             if (method == 7) {
-                if (len <= 10) {
+                if (len == 514) {
+                    llcode = 288;
+                    if (enc_symbol(bw, &lltree, llcode) != 0) return -1;
+                } else if (len <= 10) {
                     llcode = (int)len + 253;
                     if (enc_symbol(bw, &lltree, llcode) != 0) return -1;
                 } else {
@@ -985,7 +990,8 @@ static int flush_llblock(BitW *bw, const Tok *toks, int ntoks, int method)
 }
 
 typedef struct {
-    u32 *head;
+    u32 *head;   /* hash of 4 bytes, chain via prev[] */
+    u32 *head3;  /* most recent position for 3-byte hash */
     int *prev;
     const u8 *data;
     u32 n;
@@ -1002,18 +1008,98 @@ static u32 hash3(const u8 *p)
     return h & 0xFFFFUL;
 }
 
+static u32 hash4(const u8 *p)
+{
+    u32 h = ((u32)p[0] << 24) | ((u32)p[1] << 16) |
+            ((u32)p[2] << 8) | (u32)p[3];
+    h ^= h >> 15;
+    h *= 0x85EBCA6BUL;
+    h ^= h >> 13;
+    return h & 0xFFFFUL;
+}
+
+static void match_insert_h(Matcher *m, u32 pos, u32 h4, u32 h3,
+                           int has4, int has3)
+{
+    if (has4) {
+        m->prev[pos] = (int)m->head[h4];
+        m->head[h4] = pos;
+    }
+    if (has3) {
+        m->head3[h3] = pos;
+    }
+}
+
 static void match_insert(Matcher *m, u32 pos)
 {
-    if (pos + 3 <= m->n) {
-        u32 h = hash3(m->data + pos);
-        m->prev[pos] = (int)m->head[h];
-        m->head[h] = pos;
+    const u8 *data = m->data;
+    u32 h4 = 0, h3 = 0;
+    int has4 = (pos + 4 <= m->n);
+    int has3 = (pos + 3 <= m->n);
+    if (has4) h4 = hash4(data + pos);
+    if (has3) h3 = hash3(data + pos);
+    match_insert_h(m, pos, h4, h3, has4, has3);
+}
+
+static void find_best_match(Matcher *m, u32 pos, int max_chain,
+                            u32 h4, u32 h3, int has4, int has3,
+                            unsigned *bestlen_p, u32 *bestdist_p)
+{
+    const u8 *in = m->data;
+    unsigned bestlen = 0;
+    u32 bestdist = 0;
+    u32 maxl = m->maxlen;
+    u32 cur;
+
+    if (maxl > m->n - pos) maxl = m->n - pos;
+
+    if (maxl >= 4 && has4) {
+        int chain = 0;
+        cur = m->head[h4];
+        while (cur != 0xFFFFFFFFUL && cur < pos &&
+               pos - cur <= m->window && chain < max_chain) {
+            if (in[cur] == in[pos] &&
+                in[cur + 1] == in[pos + 1] &&
+                in[cur + 2] == in[pos + 2] &&
+                in[cur + 3] == in[pos + 3]) {
+                unsigned l = 4;
+                while (l < maxl && in[cur + l] == in[pos + l]) l++;
+                if (l > bestlen) {
+                    bestlen = l;
+                    bestdist = pos - cur;
+                    if (l == maxl) break;
+                }
+            }
+            {
+                int pv = m->prev[cur];
+                if (pv < 0) break;
+                cur = (u32)pv;
+            }
+            chain++;
+        }
     }
+    if (maxl >= 3 && bestlen < 4 && has3) {
+        cur = m->head3[h3];
+        if (cur != 0xFFFFFFFFUL && cur < pos && pos - cur <= m->window) {
+            if (in[cur] == in[pos] &&
+                in[cur + 1] == in[pos + 1] &&
+                in[cur + 2] == in[pos + 2]) {
+                unsigned l = 3;
+                while (l < maxl && in[cur + l] == in[pos + l]) l++;
+                if (l > bestlen) {
+                    bestlen = l;
+                    bestdist = pos - cur;
+                }
+            }
+        }
+    }
+    *bestlen_p = bestlen;
+    *bestdist_p = bestdist;
 }
 
 static unsigned char *lh_compress_core(int method, const unsigned char *in,
                                        unsigned long inlen, unsigned long *outlen,
-                                       int allow_abort, int *aborted)
+                                       int allow_abort, int *aborted, int level)
 {
     BitW bw;
     Matcher m;
@@ -1021,19 +1107,40 @@ static unsigned char *lh_compress_core(int method, const unsigned char *in,
     int ntoks = 0;
     u32 pos = 0;
     u32 i;
+    int block_tokens;
+    int max_chain;
+    int stop_now = 0;
+
+    if (level < 0) level = 0;
+    if (level > 3) level = 3;
+    if (level == 0) {
+        block_tokens = 8192;
+        max_chain = 16;
+    } else if (level == 1) {
+        block_tokens = 16384;
+        max_chain = 128;
+    } else if (level == 2) {
+        block_tokens = 32768;
+        max_chain = 256;
+    } else {
+        block_tokens = 32768;
+        max_chain = 512;
+    }
 
     if (aborted) *aborted = 0;
     memset(&bw, 0, sizeof(bw));
-    toks = (Tok *)malloc(sizeof(Tok) * BLOCK_TOKENS);
+    toks = (Tok *)malloc(sizeof(Tok) * (size_t)block_tokens);
     if (!toks) return 0;
 
     m.head = (u32 *)malloc(sizeof(u32) * 65536);
+    m.head3 = (u32 *)malloc(sizeof(u32) * 65536);
     m.prev = (int *)malloc(sizeof(int) * (inlen > 0 ? inlen : 1));
-    if (!m.head || !m.prev) {
-        free(toks); free(m.head); free(m.prev);
+    if (!m.head || !m.head3 || !m.prev) {
+        free(toks); free(m.head); free(m.head3); free(m.prev);
         return 0;
     }
     memset(m.head, 0xFF, sizeof(u32) * 65536);
+    memset(m.head3, 0xFF, sizeof(u32) * 65536);
     m.data = in;
     m.n = (u32)inlen;
     m.window = (method == 7) ? 65536UL : 8192UL;
@@ -1042,81 +1149,48 @@ static unsigned char *lh_compress_core(int method, const unsigned char *in,
     while (pos < (u32)inlen) {
         unsigned bestlen = 0;
         u32 bestdist = 0;
-        u32 maxl = m.maxlen;
-        u32 h = 0;
-        u32 cur;
-        int chain = 0;
-        int stop_now = 0;
+        int has4 = (pos + 4 <= (u32)inlen);
+        int has3 = (pos + 3 <= (u32)inlen);
+        u32 h4 = 0, h3 = 0;
+        if (has4) h4 = hash4(in + pos);
+        if (has3) h3 = hash3(in + pos);
 
-        if (maxl > (u32)inlen - pos) maxl = (u32)inlen - pos;
-
-        if (maxl >= 3) {
-            h = hash3(in + pos);
-            cur = m.head[h];
-            while (cur != 0xFFFFFFFFUL && cur < pos && pos - cur <= m.window && chain < 64) {
-                u32 dist = pos - cur;
-                if (bestlen < maxl) {
-                    if (bestlen == 0) {
-                        if (in[cur] == in[pos] &&
-                            in[cur + 1] == in[pos + 1] &&
-                            in[cur + 2] == in[pos + 2]) {
-                            unsigned l = 3;
-                            while (l < maxl && in[cur + l] == in[pos + l]) l++;
-                            if (l > bestlen) {
-                                bestlen = l;
-                                bestdist = dist;
-                                if (l == maxl) break;
-                            }
-                        }
-                    } else if (in[cur + bestlen] == in[pos + bestlen]) {
-                        unsigned l = 0;
-                        while (l < maxl && in[cur + l] == in[pos + l]) l++;
-                        if (l > bestlen) {
-                            bestlen = l;
-                            bestdist = dist;
-                            if (l == maxl) break;
-                        }
-                    }
-                }
-                {
-                    int pv = m.prev[cur];
-                    if (pv < 0) break;
-                    cur = (u32)pv;
-                }
-                chain++;
-            }
-        }
+        find_best_match(&m, pos, max_chain, h4, h3, has4, has3,
+                        &bestlen, &bestdist);
 
         if (bestlen >= 3) {
-            u32 step = bestlen;
-            Tok *t = &toks[ntoks++];
-            t->lit = 0;
-            t->length = bestlen;
-            t->dist = bestdist;
-            for (i = 0; i < step; i++) match_insert(&m, pos + i);
-            pos += step;
+            match_insert_h(&m, pos, h4, h3, has4, has3);
+            for (i = 1; i < bestlen; i++) match_insert(&m, pos + i);
+            {
+                Tok *t = &toks[ntoks++];
+                t->lit = 0;
+                t->length = bestlen;
+                t->dist = bestdist;
+            }
+            pos += bestlen;
         } else {
             Tok *t = &toks[ntoks++];
             t->lit = in[pos];
             t->length = 0;
             t->dist = 0;
-            match_insert(&m, pos);
+            match_insert_h(&m, pos, h4, h3, has4, has3);
             pos++;
         }
 
-        if (ntoks >= BLOCK_TOKENS || pos >= (u32)inlen) {
+        if (ntoks >= block_tokens || pos >= (u32)inlen) {
             if (flush_llblock(&bw, toks, ntoks, method) != 0) {
-                free(toks); free(m.head); free(m.prev); free(bw.buf);
+                free(toks); free(m.head); free(m.head3); free(m.prev); free(bw.buf);
                 return 0;
             }
             ntoks = 0;
-            if (allow_abort && pos < (u32)inlen && bw.len >= pos) {
+            if (allow_abort && pos < (u32)inlen &&
+                (bw.len + (bw.bitcnt ? 2U : 0U)) >= pos) {
                 /* Compressed output already reached input size: store fallback. */
                 stop_now = 1;
             }
         }
         if (stop_now) {
-            free(toks); free(m.head); free(m.prev); free(bw.buf);
+            free(toks); free(m.head); free(m.head3); free(m.prev); free(bw.buf);
             *outlen = inlen;
             if (aborted) *aborted = 1;
             return 0;
@@ -1125,6 +1199,7 @@ static unsigned char *lh_compress_core(int method, const unsigned char *in,
 
     free(toks);
     free(m.head);
+    free(m.head3);
     free(m.prev);
 
     if (bw_finish(&bw) != 0) {
@@ -1141,12 +1216,19 @@ static unsigned char *lh_compress_core(int method, const unsigned char *in,
 unsigned char *lh_compress(int method, const unsigned char *in, unsigned long inlen,
                            unsigned long *outlen)
 {
-    return lh_compress_core(method, in, inlen, outlen, 0, 0);
+    return lh_compress_core(method, in, inlen, outlen, 0, 0, 1);
 }
 
 unsigned char *lh_compress_limited(int method, const unsigned char *in,
                                    unsigned long inlen, unsigned long *outlen,
                                    int *aborted)
 {
-    return lh_compress_core(method, in, inlen, outlen, 1, aborted);
+    return lh_compress_core(method, in, inlen, outlen, 1, aborted, 1);
+}
+
+unsigned char *lh_compress_limited_level(int method, const unsigned char *in,
+                                         unsigned long inlen, unsigned long *outlen,
+                                         int *aborted, int level)
+{
+    return lh_compress_core(method, in, inlen, outlen, 1, aborted, level);
 }

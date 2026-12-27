@@ -13,6 +13,13 @@ unsigned char *lh_compress_limited(int method, const unsigned char *in,
                                    unsigned long inlen, unsigned long *outlen,
                                    int *aborted);
 
+/* As above with an explicit effort level: 0=fast, 1=default, 2=strong,
+   3=maximum. Higher levels search more match candidates and use larger
+   Huffman blocks. */
+unsigned char *lh_compress_limited_level(int method, const unsigned char *in,
+                                         unsigned long inlen, unsigned long *outlen,
+                                         int *aborted, int level);
+
 /* Decompress method 4, 5, 6 (LHA LH5 family) or 7 (LHARK LH7). */
 int lh_decompress(int method, const unsigned char *in, unsigned long inlen,
                   unsigned long outlen, lh_sink sink, void *ctx);

@@ -320,7 +320,7 @@ Common options:
 | `-d` | Include directory entries |
 | `-l` | Long file names |
 | `-c0` / `-c5` / `-c7` | Compression method (store / LH5 / LH7) |
-| `-tt`,`-ta1`,`-ta2`,`-toa`,`-tob` | LH7 compression search strategy |
+| `-tt`,`-ta1`,`-ta2`,`-toa`,`-tob` | Compression search effort (fast to maximum) |
 | `--` | Treat `@` and `-` as ordinary filename characters |
 
 Mode B uses a different command/option set (`m` move, `x` extract with paths,
