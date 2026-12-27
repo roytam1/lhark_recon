@@ -1317,12 +1317,16 @@ static int add_file_to_archive(FILE *out_arc, Node *node,
             unsigned long clen = 0;
             unsigned char *comp;
             int lhm = (method == '5') ? 5 : 7;
-            comp = lh_compress(lhm, raw, rawlen, &clen);
+            int aborted = 0;
+            comp = lh_compress_limited(lhm, raw, rawlen, &clen, &aborted);
             if (!comp) {
-                free(raw);
-                fatal_error(5, "");
-            }
-            if (clen < rawlen) {
+                if (!aborted) {
+                    free(raw);
+                    fatal_error(5, "");
+                }
+                method = '0';
+                packed_len = rawlen;
+            } else if (clen < rawlen) {
                 packed_len = (u32)clen;
                 enc = comp;
             } else {

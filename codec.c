@@ -8,7 +8,16 @@ typedef unsigned long u32;
 
 #define MAX_SYMS 512
 #define MAX_LEN 16
-#define BLOCK_TOKENS 8192
+#define BLOCK_TOKENS 16384
+#define FAST_BITS 10
+#define FAST_SIZE (1 << FAST_BITS)
+
+static const u32 g_bitmask[17] = {
+    0x0000UL, 0x0001UL, 0x0003UL, 0x0007UL, 0x000FUL,
+    0x001FUL, 0x003FUL, 0x007FUL, 0x00FFUL, 0x01FFUL,
+    0x03FFUL, 0x07FFUL, 0x0FFFUL, 0x1FFFUL, 0x3FFFUL,
+    0x7FFFUL, 0xFFFFUL
+};
 
 /* ---------------- bit writer ---------------- */
 
@@ -20,39 +29,34 @@ typedef struct {
     int bitcnt; /* number of valid bits currently in bitacc (0..15) */
 } BitW;
 
-static int bw_putbyte(BitW *w, u8 b)
+static int bw_grow(BitW *w)
 {
-    if (w->len >= w->cap) {
-        u32 ncap = w->cap ? w->cap * 2 : 4096;
-        u8 *nb = (u8 *)realloc(w->buf, ncap);
-        if (!nb) return -1;
-        w->buf = nb;
-        w->cap = ncap;
-    }
-    w->buf[w->len++] = b;
+    u32 ncap = w->cap ? w->cap * 2 : 4096;
+    u8 *nb = (u8 *)realloc(w->buf, ncap);
+    if (!nb) return -1;
+    w->buf = nb;
+    w->cap = ncap;
     return 0;
 }
 
 static int bw_putbits(BitW *w, u32 val, int n)
 {
-    u32 mask;
+    u32 word;
     if (n <= 0) return 0;
-    if (n >= 32) {
-        mask = 0xFFFFFFFFUL;
-    } else {
-        mask = (1UL << n) - 1UL;
-    }
-    val &= mask;
+    val &= g_bitmask[n];
     w->bitacc = (w->bitacc << n) | val;
     w->bitcnt += n;
-    while (w->bitcnt >= 16) {
-        u32 word;
+    if (w->bitcnt >= 16) {
         w->bitcnt -= 16;
         word = (w->bitacc >> w->bitcnt) & 0xFFFFUL;
-        if (bw_putbyte(w, (u8)(word >> 8)) != 0) return -1;
-        if (bw_putbyte(w, (u8)(word & 0xFF)) != 0) return -1;
+        if (w->len + 2 > w->cap) {
+            if (bw_grow(w) != 0) return -1;
+        }
+        w->buf[w->len] = (u8)(word >> 8);
+        w->buf[w->len + 1] = (u8)(word & 0xFF);
+        w->len += 2;
         if (w->bitcnt == 0) w->bitacc = 0;
-        else w->bitacc &= (1UL << w->bitcnt) - 1UL;
+        else w->bitacc &= g_bitmask[w->bitcnt];
     }
     return 0;
 }
@@ -66,8 +70,12 @@ static int bw_finish(BitW *w)
 {
     if (w->bitcnt > 0) {
         u32 word = (w->bitacc << (16 - w->bitcnt)) & 0xFFFFUL;
-        if (bw_putbyte(w, (u8)(word >> 8)) != 0) return -1;
-        if (bw_putbyte(w, (u8)(word & 0xFF)) != 0) return -1;
+        if (w->len + 2 > w->cap) {
+            if (bw_grow(w) != 0) return -1;
+        }
+        w->buf[w->len] = (u8)(word >> 8);
+        w->buf[w->len + 1] = (u8)(word & 0xFF);
+        w->len += 2;
         w->bitcnt = 0;
         w->bitacc = 0;
     }
@@ -84,25 +92,39 @@ typedef struct {
     int bitcnt;
 } BitR;
 
+static void br_fill(BitR *r, int need)
+{
+    while (r->bitcnt < need && r->pos < r->len) {
+        r->bitbuf = (r->bitbuf << 8) | (u32)r->buf[r->pos++];
+        r->bitcnt += 8;
+    }
+}
+
 static int br_getbit(BitR *r)
 {
-    int b;
     if (r->bitcnt == 0) {
-        r->bitbuf = (r->pos < r->len) ? (u32)r->buf[r->pos++] : 0;
+        if (r->pos >= r->len) return 0;
+        r->bitbuf = (u32)r->buf[r->pos++];
         r->bitcnt = 8;
     }
-    b = (int)((r->bitbuf >> 7) & 1);
-    r->bitbuf = (r->bitbuf << 1) & 0xFF;
     r->bitcnt--;
-    return b;
+    return (int)((r->bitbuf >> r->bitcnt) & 1);
 }
 
 static u32 br_getbits(BitR *r, int n)
 {
-    u32 v = 0;
-    int i;
-    for (i = 0; i < n; i++) v = (v << 1) | (u32)br_getbit(r);
-    return v;
+    if (n <= 0) return 0;
+    if (r->bitcnt < n) br_fill(r, n);
+    if (r->bitcnt >= n) {
+        r->bitcnt -= n;
+        return (r->bitbuf >> r->bitcnt) & g_bitmask[n];
+    }
+    {
+        int have = r->bitcnt;
+        u32 v = (r->bitbuf & g_bitmask[have]) << (n - have);
+        r->bitcnt = 0;
+        return v;
+    }
 }
 
 /* ---------------- Huffman helpers ---------------- */
@@ -122,6 +144,8 @@ typedef struct {
     u32 first_code[MAX_LEN + 1];
     int first_idx[MAX_LEN + 1];
     u16 syms[MAX_SYMS];
+    u16 fast_sym[FAST_SIZE];
+    u8 fast_len[FAST_SIZE];
 } DecTree;
 
 static int build_enc_codes(EncTree *t, int n, const u8 *lens)
@@ -155,7 +179,8 @@ static int build_enc_codes(EncTree *t, int n, const u8 *lens)
 
 static int build_dec_tree(DecTree *t, int n, const u8 *lens)
 {
-    int i, l, idx;
+    int i, l, idx, k;
+    u32 next[MAX_LEN + 1];
     t->n = n;
     t->maxlen = 0;
     t->fixed = 0;
@@ -164,6 +189,7 @@ static int build_dec_tree(DecTree *t, int n, const u8 *lens)
         t->count[i] = 0;
         t->first_code[i] = 0;
         t->first_idx[i] = 0;
+        next[i] = 0;
     }
     for (i = 0; i < n; i++) {
         if (lens[i] > MAX_LEN) return -1;
@@ -176,6 +202,7 @@ static int build_dec_tree(DecTree *t, int n, const u8 *lens)
         for (l = 1; l <= MAX_LEN; l++) {
             code = (code + t->count[l - 1]) << 1;
             t->first_code[l] = code;
+            next[l] = code;
         }
     }
     idx = 0;
@@ -187,23 +214,51 @@ static int build_dec_tree(DecTree *t, int n, const u8 *lens)
             }
         }
     }
+    for (k = 0; k < FAST_SIZE; k++) t->fast_len[k] = 0;
+    for (i = 0; i < n; i++) {
+        l = lens[i];
+        if (l > 0 && l <= FAST_BITS) {
+            u32 code = next[l]++;
+            u32 base = code << (FAST_BITS - l);
+            u32 cnt = 1UL << (FAST_BITS - l);
+            for (k = 0; k < (int)cnt; k++) {
+                t->fast_sym[base + (u32)k] = (u16)i;
+                t->fast_len[base + (u32)k] = (u8)l;
+            }
+        } else if (l > FAST_BITS) {
+            next[l]++;
+        }
+    }
     return 0;
 }
 
 static int dec_symbol(BitR *r, const DecTree *t)
 {
-    u32 code = 0;
-    int l;
     if (t->fixed) return t->fixed_sym;
-    for (l = 1; l <= t->maxlen; l++) {
-        code = (code << 1) | (u32)br_getbit(r);
-        if (t->count[l] != 0) {
-            if (code >= t->first_code[l] &&
+    if (r->bitcnt < FAST_BITS) br_fill(r, FAST_BITS);
+    {
+        u32 peek;
+        int fl;
+        if (r->bitcnt >= FAST_BITS) {
+            peek = (r->bitbuf >> (r->bitcnt - FAST_BITS)) & (FAST_SIZE - 1);
+        } else {
+            peek = (r->bitbuf & g_bitmask[r->bitcnt]) << (FAST_BITS - r->bitcnt);
+        }
+        fl = t->fast_len[peek];
+        if (fl > 0 && fl <= r->bitcnt) {
+            r->bitcnt -= fl;
+            return (int)t->fast_sym[peek];
+        }
+    }
+    {
+        u32 code = 0;
+        int l;
+        for (l = 1; l <= t->maxlen; l++) {
+            code = (code << 1) | (u32)br_getbit(r);
+            if (t->count[l] != 0 &&
+                code >= t->first_code[l] &&
                 code - t->first_code[l] < t->count[l]) {
                 int idx = t->first_idx[l] + (int)(code - t->first_code[l]);
-                if (idx >= 0 && idx < t->n + 0) {
-                    /* syms index range is bounded by number of nonzero codes */
-                }
                 return (int)t->syms[idx];
             }
         }
@@ -250,27 +305,33 @@ static int item_less(const PMItem *pool, int a, int b)
     return a < b;
 }
 
+#define PM_POOL_MAX (MAX_SYMS * (MAX_LEN + 3) + 32)
+static PMItem g_pm_pool[PM_POOL_MAX];
+static int g_pm_active[MAX_SYMS];
+static int g_pm_leaf[MAX_SYMS];
+static int g_pm_prev[2 * MAX_SYMS + 8];
+static int g_pm_cur[2 * MAX_SYMS + 8];
+static int g_pm_pk[MAX_SYMS + 8];
+
 static int make_lengths(const u32 *freq, int n, int maxlen, u8 *lens)
 {
-    int *active;
+    PMItem *pool = g_pm_pool;
+    int *active = g_pm_active;
+    int *leafids = g_pm_leaf;
+    int *prev = g_pm_prev;
+    int *cur = g_pm_cur;
+    int *pk = g_pm_pk;
     int nact = 0;
     int i, j;
-    PMItem *pool = 0;
     int pool_n = 0, pool_cap;
-    int *leafids = 0;
-    int *prev = 0, *cur = 0, *pk = 0;
     int prev_len, pk_cnt;
 
+    if (n > MAX_SYMS) return -1;
     for (i = 0; i < n; i++) lens[i] = 0;
-    active = (int *)malloc(sizeof(int) * (n > 0 ? n : 1));
-    if (!active) return -1;
     for (i = 0; i < n; i++) {
         if (freq[i] != 0) active[nact++] = i;
     }
-    if (nact == 0) {
-        free(active);
-        return 0;
-    }
+    if (nact == 0) return 0;
     if (nact == 1) {
         int a = active[0];
         int b = -1;
@@ -278,9 +339,8 @@ static int make_lengths(const u32 *freq, int n, int maxlen, u8 *lens)
         for (i = 0; i < n; i++) {
             if (i != a) { b = i; break; }
         }
-        if (b < 0) { free(active); return -1; }
+        if (b < 0) return -1;
         lens[b] = 1;
-        free(active);
         return 0;
     }
 
@@ -298,18 +358,9 @@ static int make_lengths(const u32 *freq, int n, int maxlen, u8 *lens)
     }
 
     pool_cap = (maxlen + 3) * nact + 32;
-    pool = (PMItem *)malloc(sizeof(PMItem) * pool_cap);
-    leafids = (int *)malloc(sizeof(int) * nact);
-    prev = (int *)malloc(sizeof(int) * (2 * nact + 8));
-    cur = (int *)malloc(sizeof(int) * (2 * nact + 8));
-    pk = (int *)malloc(sizeof(int) * (nact + 8));
-    if (!pool || !leafids || !prev || !cur || !pk) {
-        free(pool); free(leafids); free(prev); free(cur); free(pk); free(active);
-        return -1;
-    }
+    if (pool_cap > PM_POOL_MAX) return -1;
 
     for (i = 0; i < nact; i++) {
-        if (pool_n >= pool_cap) { /* should not happen */ }
         pool[pool_n].weight = freq[active[i]];
         pool[pool_n].left = -1;
         pool[pool_n].right = -1;
@@ -322,13 +373,11 @@ static int make_lengths(const u32 *freq, int n, int maxlen, u8 *lens)
 
     for (j = 1; j < maxlen; j++) {
         int li, pi, ci;
+        int *tmp;
         pk_cnt = 0;
         for (i = 0; i + 1 < prev_len; i += 2) {
             int id1 = prev[i], id2 = prev[i + 1];
-            if (pool_n >= pool_cap) {
-                free(pool); free(leafids); free(prev); free(cur); free(pk); free(active);
-                return -1;
-            }
+            if (pool_n >= pool_cap) return -1;
             pool[pool_n].weight = pool[id1].weight + pool[id2].weight;
             pool[pool_n].left = id1;
             pool[pool_n].right = id2;
@@ -344,10 +393,8 @@ static int make_lengths(const u32 *freq, int n, int maxlen, u8 *lens)
             else if (item_less(pool, leafids[li], pk[pi])) cur[ci++] = leafids[li++];
             else cur[ci++] = pk[pi++];
         }
-        {
-            int *tmp = prev; prev = cur; cur = tmp;
-            prev_len = ci;
-        }
+        tmp = prev; prev = cur; cur = tmp;
+        prev_len = ci;
     }
 
     {
@@ -357,31 +404,21 @@ static int make_lengths(const u32 *freq, int n, int maxlen, u8 *lens)
         for (i = 0; i < need; i++) {
             pm_traverse(pool, prev[i], lens, &ok);
         }
-        if (!ok) {
-            free(pool); free(leafids); free(prev); free(cur); free(pk); free(active);
-            return -1;
-        }
+        if (!ok) return -1;
     }
 
     /* sanity: all active have length 1..maxlen and Kraft sum is complete */
     {
         u32 sum = 0;
         for (i = 0; i < n; i++) {
-            if (lens[i] > maxlen) {
-                free(pool); free(leafids); free(prev); free(cur); free(pk); free(active);
-                return -1;
-            }
+            if (lens[i] > maxlen) return -1;
             if (lens[i] != 0) sum += (1UL << (16 - lens[i]));
         }
         if (sum != 65536UL) {
             /* fall back to a fixed complete code if the package merge fails */
-            int used = 0;
             int bits = 0;
-            int cnt;
-            (void)used; (void)bits;
-            cnt = nact;
+            int cnt = nact;
             while ((1 << bits) < cnt) bits++;
-            /* assign simple lengths <= maxlen */
             for (i = 0; i < n; i++) lens[i] = 0;
             for (i = 0; i < nact; i++) {
                 int depth = bits;
@@ -391,8 +428,6 @@ static int make_lengths(const u32 *freq, int n, int maxlen, u8 *lens)
             }
         }
     }
-
-    free(pool); free(leafids); free(prev); free(cur); free(pk); free(active);
     return 0;
 }
 
@@ -508,10 +543,13 @@ static int read_c_len(BitR *r, const DecTree *pttree, int nc, DecTree *ctree)
 
 /* ---------------- decompression ---------------- */
 
+#define DEC_STAGE_SIZE 65536UL
+#define DEC_STAGE_PAD  1024UL
+
 typedef struct {
     u8 win[65536];
     u32 pos;
-    u8 stage[65536];
+    u8 stage[DEC_STAGE_SIZE + DEC_STAGE_PAD];
     u32 stg;
     lh_sink sink;
     void *ctx;
@@ -530,42 +568,44 @@ static int dec_flush(DecState *s)
 
 static int dec_emit_lit(DecState *s, u8 b)
 {
-    if (s->produced >= s->target) return 0;
     s->win[s->pos & 0xFFFFUL] = b;
     s->pos++;
     s->stage[s->stg++] = b;
     s->produced++;
-    if (s->stg == sizeof(s->stage)) {
-        if (dec_flush(s) != 0) return -1;
-    }
-    if (s->produced >= s->target) {
-        if (dec_flush(s) != 0) return -1;
-    }
+    if (s->stg >= DEC_STAGE_SIZE) return dec_flush(s);
     return 0;
 }
 
 static int dec_copy_match(DecState *s, unsigned length, u32 distance)
 {
     u32 i;
+    u32 n = length;
+    u32 pos;
+    u32 src;
+    u32 stg;
+    u32 rem;
+    u8 *win;
+    u8 *stage;
     if (distance == 0 || distance > 65536UL) return -1;
-    for (i = 0; i < length; i++) {
-        u32 src;
-        u8 b;
-        if (s->produced >= s->target) break;
-        src = (s->pos - distance) & 0xFFFFUL;
-        b = s->win[src];
-        s->win[s->pos & 0xFFFFUL] = b;
-        s->pos++;
-        s->stage[s->stg++] = b;
-        s->produced++;
-        if (s->stg == sizeof(s->stage)) {
-            if (dec_flush(s) != 0) return -1;
-        }
-        if (s->produced >= s->target) break;
+    rem = s->target - s->produced;
+    if (n > rem) n = rem;
+    if (n == 0) return 0;
+    pos = s->pos & 0xFFFFUL;
+    src = (pos - distance) & 0xFFFFUL;
+    stg = s->stg;
+    win = s->win;
+    stage = s->stage;
+    for (i = 0; i < n; i++) {
+        u8 b = win[src];
+        win[pos] = b;
+        stage[stg + i] = b;
+        src = (src + 1) & 0xFFFFUL;
+        pos = (pos + 1) & 0xFFFFUL;
     }
-    if (s->produced >= s->target) {
-        if (dec_flush(s) != 0) return -1;
-    }
+    s->pos = pos;
+    s->stg = stg + n;
+    s->produced += n;
+    if (s->stg >= DEC_STAGE_SIZE) return dec_flush(s);
     return 0;
 }
 
@@ -719,9 +759,8 @@ static int flush_llblock(BitW *bw, const Tok *toks, int ntoks, int method)
     int np_nbit = (method == 7) ? 6 : 4;
     u32 llfreq[MAX_SYMS], offfreq[MAX_SYMS], ptfreq[19];
     u8 lllen[MAX_SYMS], offlen[MAX_SYMS], ptlen[19];
+    static CLSym clseq[MAX_SYMS + 8];
     EncTree lltree, offtree, pttree;
-    Tok *dummy_toks = 0;
-    CLSym *clseq = 0;
     int cln = 0;
     int i, j, last;
 
@@ -731,7 +770,6 @@ static int flush_llblock(BitW *bw, const Tok *toks, int ntoks, int method)
     memset(lllen, 0, sizeof(lllen));
     memset(offlen, 0, sizeof(offlen));
     memset(ptlen, 0, sizeof(ptlen));
-    (void)dummy_toks;
 
     for (i = 0; i < ntoks; i++) {
         if (toks[i].length == 0) {
@@ -805,8 +843,6 @@ static int flush_llblock(BitW *bw, const Tok *toks, int ntoks, int method)
     if (last < 0) return -1;
     cln = last + 1;
 
-    clseq = (CLSym *)malloc(sizeof(CLSym) * (cln + 4));
-    if (!clseq) return -1;
     j = 0;
     i = 0;
     while (i < cln) {
@@ -846,40 +882,32 @@ static int flush_llblock(BitW *bw, const Tok *toks, int ntoks, int method)
                     clseq[j].sym = 2;
                     clseq[j].extra = (u16)(k - 20);
                     clseq[j].ebits = 9;
-                    ptfreq[2]++; j++; k -= (j > 0 ? 0 : 0);
-                    /* k was consumed entirely */
+                    ptfreq[2]++; j++;
                     k = 0;
                 }
             }
         }
     }
 
-    if (make_lengths(ptfreq, 19, MAX_LEN, ptlen) != 0) {
-        free(clseq);
-        return -1;
-    }
-    if (build_enc_codes(&pttree, 19, ptlen) != 0) {
-        free(clseq);
-        return -1;
-    }
+    if (make_lengths(ptfreq, 19, MAX_LEN, ptlen) != 0) return -1;
+    if (build_enc_codes(&pttree, 19, ptlen) != 0) return -1;
 
     /* header: block token count */
-    if (bw_putbits(bw, (u32)ntoks, 16) != 0) { free(clseq); return -1; }
+    if (bw_putbits(bw, (u32)ntoks, 16) != 0) return -1;
 
     /* tree used to encode c_len symbols */
-    if (write_pt_len(bw, ptlen, 19, 5, 3) != 0) { free(clseq); return -1; }
+    if (write_pt_len(bw, ptlen, 19, 5, 3) != 0) return -1;
 
     /* c_len values */
-    if (bw_putbits(bw, (u32)cln, 9) != 0) { free(clseq); return -1; }
+    if (bw_putbits(bw, (u32)cln, 9) != 0) return -1;
     for (i = 0; i < j; i++) {
-        if (enc_symbol(bw, &pttree, clseq[i].sym) != 0) { free(clseq); return -1; }
+        if (enc_symbol(bw, &pttree, clseq[i].sym) != 0) return -1;
         if (clseq[i].ebits == 4) {
-            if (bw_putbits(bw, clseq[i].extra, 4) != 0) { free(clseq); return -1; }
+            if (bw_putbits(bw, clseq[i].extra, 4) != 0) return -1;
         } else if (clseq[i].ebits == 9) {
-            if (bw_putbits(bw, clseq[i].extra, 9) != 0) { free(clseq); return -1; }
+            if (bw_putbits(bw, clseq[i].extra, 9) != 0) return -1;
         }
     }
-    free(clseq);
 
     /* offset tree */
     {
@@ -983,8 +1011,9 @@ static void match_insert(Matcher *m, u32 pos)
     }
 }
 
-unsigned char *lh_compress(int method, const unsigned char *in, unsigned long inlen,
-                           unsigned long *outlen)
+static unsigned char *lh_compress_core(int method, const unsigned char *in,
+                                       unsigned long inlen, unsigned long *outlen,
+                                       int allow_abort, int *aborted)
 {
     BitW bw;
     Matcher m;
@@ -993,6 +1022,7 @@ unsigned char *lh_compress(int method, const unsigned char *in, unsigned long in
     u32 pos = 0;
     u32 i;
 
+    if (aborted) *aborted = 0;
     memset(&bw, 0, sizeof(bw));
     toks = (Tok *)malloc(sizeof(Tok) * BLOCK_TOKENS);
     if (!toks) return 0;
@@ -1003,7 +1033,7 @@ unsigned char *lh_compress(int method, const unsigned char *in, unsigned long in
         free(toks); free(m.head); free(m.prev);
         return 0;
     }
-    for (i = 0; i < 65536UL; i++) m.head[i] = 0xFFFFFFFFUL;
+    memset(m.head, 0xFF, sizeof(u32) * 65536);
     m.data = in;
     m.n = (u32)inlen;
     m.window = (method == 7) ? 65536UL : 8192UL;
@@ -1012,23 +1042,34 @@ unsigned char *lh_compress(int method, const unsigned char *in, unsigned long in
     while (pos < (u32)inlen) {
         unsigned bestlen = 0;
         u32 bestdist = 0;
+        u32 maxl = m.maxlen;
         u32 h = 0;
         u32 cur;
         int chain = 0;
+        int stop_now = 0;
 
-        if (pos + 3 <= (u32)inlen) {
+        if (maxl > (u32)inlen - pos) maxl = (u32)inlen - pos;
+
+        if (maxl >= 3) {
             h = hash3(in + pos);
             cur = m.head[h];
-            while (cur != 0xFFFFFFFFUL && cur < pos && pos - cur <= m.window && chain < 256) {
+            while (cur != 0xFFFFFFFFUL && cur < pos && pos - cur <= m.window && chain < 64) {
                 u32 dist = pos - cur;
-                unsigned maxl = m.maxlen;
-                unsigned l;
-                if (maxl > (u32)inlen - pos) maxl = (u32)inlen - pos;
                 if (bestlen < maxl) {
-                    /* quick check at bestlen position */
-                    if (bestlen == 0 ||
-                        in[cur + bestlen] == in[pos + bestlen]) {
-                        l = 0;
+                    if (bestlen == 0) {
+                        if (in[cur] == in[pos] &&
+                            in[cur + 1] == in[pos + 1] &&
+                            in[cur + 2] == in[pos + 2]) {
+                            unsigned l = 3;
+                            while (l < maxl && in[cur + l] == in[pos + l]) l++;
+                            if (l > bestlen) {
+                                bestlen = l;
+                                bestdist = dist;
+                                if (l == maxl) break;
+                            }
+                        }
+                    } else if (in[cur + bestlen] == in[pos + bestlen]) {
+                        unsigned l = 0;
                         while (l < maxl && in[cur + l] == in[pos + l]) l++;
                         if (l > bestlen) {
                             bestlen = l;
@@ -1069,6 +1110,16 @@ unsigned char *lh_compress(int method, const unsigned char *in, unsigned long in
                 return 0;
             }
             ntoks = 0;
+            if (allow_abort && pos < (u32)inlen && bw.len >= pos) {
+                /* Compressed output already reached input size: store fallback. */
+                stop_now = 1;
+            }
+        }
+        if (stop_now) {
+            free(toks); free(m.head); free(m.prev); free(bw.buf);
+            *outlen = inlen;
+            if (aborted) *aborted = 1;
+            return 0;
         }
     }
 
@@ -1085,4 +1136,17 @@ unsigned char *lh_compress(int method, const unsigned char *in, unsigned long in
         bw.buf = (u8 *)malloc(1);
     }
     return bw.buf;
+}
+
+unsigned char *lh_compress(int method, const unsigned char *in, unsigned long inlen,
+                           unsigned long *outlen)
+{
+    return lh_compress_core(method, in, inlen, outlen, 0, 0);
+}
+
+unsigned char *lh_compress_limited(int method, const unsigned char *in,
+                                   unsigned long inlen, unsigned long *outlen,
+                                   int *aborted)
+{
+    return lh_compress_core(method, in, inlen, outlen, 1, aborted);
 }

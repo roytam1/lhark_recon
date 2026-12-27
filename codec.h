@@ -7,6 +7,12 @@ typedef int (*lh_sink)(void *ctx, const unsigned char *data, unsigned long len);
 unsigned char *lh_compress(int method, const unsigned char *in, unsigned long inlen,
                            unsigned long *outlen);
 
+/* As above, but may stop early if compressed data is already larger than the
+   input; returns NULL with *aborted = 1 in that case. */
+unsigned char *lh_compress_limited(int method, const unsigned char *in,
+                                   unsigned long inlen, unsigned long *outlen,
+                                   int *aborted);
+
 /* Decompress method 4, 5, 6 (LHA LH5 family) or 7 (LHARK LH7). */
 int lh_decompress(int method, const unsigned char *in, unsigned long inlen,
                   unsigned long outlen, lh_sink sink, void *ctx);
